@@ -1,0 +1,355 @@
+// ============================================================================
+// NTC SENSOR DATA
+// ============================================================================
+const float R_NOMINAL = 10000.0;
+const float T_NOMINAL = 298.15;  
+const float BETA = 3988.0;        
+const float R_KNOWN = 10000.0;     
+
+// ============================================================================
+// THERMAL PROFILE PARAMETERS (UPDATED)
+// ============================================================================
+const float TEMP_MAX = 80.0;
+const float TEMP_MIN = 20.0;
+const float GRADIENT_DEGREES_PER_MINUTE = 0.5;      // Set to 0.5 degrees per minute
+const unsigned long HOLD_TIME_MS = 1800000;         // 30 minutes (30 * 60 * 1000 ms)
+
+// ============================================================================
+// PI PARAMETERS (Proportional-Integral)
+// ============================================================================
+const float Kp_H = 25.0;  const float Ki_H = 0.5;   // Heating (Salita)
+const float Kp_C = 15.0;  const float Ki_C = 0.25;  // Cooling (Discesa)
+
+// ============================================================================
+// DATA STRUCTURES FOR MULTI-MODULE AND SYNCHRONIZATION
+// ============================================================================
+enum State {
+  START_HEATING, IN_HEATING, WAITING_SYNC_HEATING,
+  START_HOT_HOLD, IN_HOT_HOLD, WAITING_SYNC_HOT_HOLD,
+  START_COOLING, IN_COOLING, WAITING_SYNC_COOLING,
+  START_COLD_HOLD, IN_COLD_HOLD, WAITING_SYNC_COLD_HOLD,
+  FINISHED
+};
+
+struct PeltierModule {
+  String name;
+  int pinNTC;
+  int pinRPWM;
+  int pinLPWM;
+  float uncertainty;
+  
+  State state;
+  unsigned long phaseStartTime;
+  float startTemp;
+  bool rampInitialized;
+  float int_Peltier;
+  float currentTarget;
+  float output_to_print;
+  float temperature;
+};
+
+struct PassiveSensor {
+  String name;
+  int pinNTC;
+  float uncertainty;
+  float temperature;
+};
+
+// ============================================================================
+// UPDATED MODULES (Added Mod_2)
+// ============================================================================
+const int NUM_MODULES = 3; // Upgraded to 3 modules
+PeltierModule modules[NUM_MODULES] = {
+  {"Mod_1", A0, 3,  5,  0.89, START_HEATING, 0, 0.0, false, 0.0, 0.0, 0.0, 0.0},
+  {"Mod_2", A2, 10, 11, 0.88, START_HEATING, 0, 0.0, false, 0.0, 0.0, 0.0, 0.0}, // Added module
+  {"Mod_3", A1, 6,  9,  0.87, START_HEATING, 0, 0.0, false, 0.0, 0.0, 0.0, 0.0}
+};
+
+const int NUM_PASSIVES = 3;
+PassiveSensor passiveSensors[NUM_PASSIVES] = {
+  {"Plate_A3", A3, 0.92, 0.0},
+  {"Plate_A4", A4, 0.71, 0.0},
+  {"Plate_A5", A5, 0.78, 0.0}
+};
+
+float averagePlateTemp = 0.0;
+const float AVERAGE_UNCERTAINTY = 0.80;
+
+void setup() {
+  Serial.begin(9600);
+
+  for (int i = 0; i < NUM_MODULES; i++) {
+    pinMode(modules[i].pinRPWM, OUTPUT);
+    pinMode(modules[i].pinLPWM, OUTPUT);
+    digitalWrite(modules[i].pinRPWM, LOW);
+    digitalWrite(modules[i].pinLPWM, LOW);
+  }
+}
+
+void loop() {
+  unsigned long currentTime = millis();
+
+  readPassiveSensors();
+
+  for (int i = 0; i < NUM_MODULES; i++) {
+    updateModule(modules[i], currentTime);
+  }
+  
+  checkSynchronization();
+  
+  // ============================================================================
+  // TELEMETRY PRINT TO SERIAL MONITOR (Improved Format)
+  // ============================================================================
+  Serial.print("Avg_Temp: ");
+  Serial.print(averagePlateTemp, 2);
+  Serial.print(" C  |  ");
+
+  for (int i = 0; i < NUM_MODULES; i++) {
+    Serial.print(modules[i].name);
+    Serial.print(" -> Temp: "); Serial.print(modules[i].temperature, 2);
+    Serial.print(" C, Target: "); Serial.print(modules[i].currentTarget, 2);
+    Serial.print(" C, PWM: "); Serial.print(modules[i].output_to_print, 0); // PWM without decimals
+    
+    if (i < NUM_MODULES - 1) {
+      Serial.print("  |  ");
+    }
+  }
+  Serial.println();
+
+  delay(1000);
+}
+
+// ============================================================================
+// GLOBAL SYNCHRONIZATION FUNCTION
+// ============================================================================
+void checkSynchronization() {
+  bool allWaitingHeating = true;
+  bool allWaitingHotHold = true;
+  bool allWaitingCooling = true;
+  bool allWaitingColdHold = true;
+
+  for (int i = 0; i < NUM_MODULES; i++) {
+    if (modules[i].state != WAITING_SYNC_HEATING) allWaitingHeating = false;
+    if (modules[i].state != WAITING_SYNC_HOT_HOLD) allWaitingHotHold = false;
+    if (modules[i].state != WAITING_SYNC_COOLING) allWaitingCooling = false;
+    if (modules[i].state != WAITING_SYNC_COLD_HOLD) allWaitingColdHold = false;
+  }
+
+  if (allWaitingHeating) {
+    Serial.println("\n*** SYNC: Average Plate Temp reached TEMP_MAX. Starting Hot Hold! ***\n");
+    for (int i = 0; i < NUM_MODULES; i++) modules[i].state = START_HOT_HOLD;
+  }
+  else if (allWaitingHotHold) {
+    Serial.println("\n*** SYNC: Hot Hold finished for all modules. Starting Cooling! ***\n");
+    for (int i = 0; i < NUM_MODULES; i++) modules[i].state = START_COOLING;
+  }
+  else if (allWaitingCooling) {
+    Serial.println("\n*** SYNC: Average Plate Temp reached TEMP_MIN. Starting Cold Hold! ***\n");
+    for (int i = 0; i < NUM_MODULES; i++) modules[i].state = START_COLD_HOLD;
+  }
+  else if (allWaitingColdHold) {
+    Serial.println("\n*** SYNC: Cycle completed for all modules. Shutting down (FINISHED). ***\n");
+    for (int i = 0; i < NUM_MODULES; i++) modules[i].state = FINISHED;
+  }
+}
+
+// ============================================================================
+// PASSIVE SENSORS READ AND AVERAGE CALCULATION FUNCTION
+// ============================================================================
+void readPassiveSensors() {
+  float sumTemp = 0.0;
+  int validCount = 0;
+
+  for (int i = 0; i < NUM_PASSIVES; i++) {
+    int adcValue = analogRead(passiveSensors[i].pinNTC);
+    if (adcValue > 0 && adcValue < 1023) {
+      float resistanceNTC = R_KNOWN * ((float)adcValue / (1023.0 - adcValue));
+      float tempKelvin = 1.0 / ((1.0 / T_NOMINAL) + (1.0 / BETA) * log(resistanceNTC / R_NOMINAL));
+      passiveSensors[i].temperature = tempKelvin - 273.15;
+      sumTemp += passiveSensors[i].temperature;
+      validCount++;
+    } else {
+      passiveSensors[i].temperature = 0.0;
+    }
+  }
+
+  if (validCount > 0) {
+    averagePlateTemp = sumTemp / (float)validCount;
+  } else {
+    averagePlateTemp = 0.0;
+  }
+}
+
+// ============================================================================
+// SINGLE MODULE STATE MANAGEMENT FUNCTION
+// ============================================================================
+void updateModule(PeltierModule &mod, unsigned long currentTime) {
+  bool validSensor = false;
+  mod.temperature = 0.0;
+
+  int adcValue = analogRead(mod.pinNTC);
+
+  if (adcValue > 0 && adcValue < 1023) {
+    float resistanceNTC = R_KNOWN * ((float)adcValue / (1023.0 - adcValue));
+    float tempKelvin = 1.0 / ((1.0 / T_NOMINAL) + (1.0 / BETA) * log(resistanceNTC / R_NOMINAL));
+    mod.temperature = tempKelvin - 273.15;
+    validSensor = true;
+  }
+
+  if (validSensor) {
+    if (!mod.rampInitialized) {
+      mod.rampInitialized = true;
+      mod.phaseStartTime = currentTime;
+      mod.startTemp = averagePlateTemp;
+      mod.currentTarget = mod.startTemp;
+      Serial.print("\n*** LOG "); Serial.print(mod.name); Serial.println(": System Startup. Starting Heating Ramp ***\n");
+    }
+
+    unsigned long elapsedTime = currentTime - mod.phaseStartTime;
+
+    switch (mod.state) {
+      case START_HEATING:
+        mod.startTemp = averagePlateTemp;
+        mod.phaseStartTime = currentTime;
+        mod.int_Peltier = 0.0;
+        mod.state = IN_HEATING;
+        break;
+
+      case IN_HEATING:
+        mod.currentTarget = mod.startTemp + ((GRADIENT_DEGREES_PER_MINUTE * (float)elapsedTime) / 60000.0);
+        if (mod.currentTarget >= TEMP_MAX) {
+          mod.currentTarget = TEMP_MAX;
+          if (averagePlateTemp >= (TEMP_MAX - AVERAGE_UNCERTAINTY)) {
+            Serial.print("\n*** LOG "); Serial.print(mod.name); Serial.println(": Average plate temp reached MAX target. Waiting sync... ***\n");
+            mod.state = WAITING_SYNC_HEATING;
+            break;
+          }
+        }
+        applyPID(mod, Kp_H, Ki_H, averagePlateTemp);
+        break;
+
+      case WAITING_SYNC_HEATING:
+        mod.currentTarget = TEMP_MAX;
+        applyPID(mod, Kp_H, Ki_H, averagePlateTemp);
+        break;
+
+      case START_HOT_HOLD:
+        mod.phaseStartTime = currentTime;
+        mod.state = IN_HOT_HOLD;
+        break;
+
+      case IN_HOT_HOLD:
+        mod.currentTarget = TEMP_MAX;
+        if (elapsedTime >= HOLD_TIME_MS) {
+          mod.state = WAITING_SYNC_HOT_HOLD;
+          break;
+        }
+        applyPID(mod, Kp_H, Ki_H, averagePlateTemp);
+        break;
+
+      case WAITING_SYNC_HOT_HOLD:
+        mod.currentTarget = TEMP_MAX;
+        applyPID(mod, Kp_H, Ki_H, averagePlateTemp);
+        break;
+
+      case START_COOLING:
+        mod.startTemp = averagePlateTemp;
+        mod.phaseStartTime = currentTime;
+        mod.int_Peltier = 0.0;
+        mod.state = IN_COOLING;
+        break;
+
+      case IN_COOLING:
+        mod.currentTarget = mod.startTemp - ((GRADIENT_DEGREES_PER_MINUTE * (float)elapsedTime) / 60000.0);
+        if (mod.currentTarget <= TEMP_MIN) {
+          mod.currentTarget = TEMP_MIN;
+          if (averagePlateTemp <= (TEMP_MIN + AVERAGE_UNCERTAINTY)) {
+            Serial.print("\n*** LOG "); Serial.print(mod.name); Serial.println(": Average plate temp reached MIN target. Waiting sync... ***\n");
+            mod.state = WAITING_SYNC_COOLING;
+            break;
+          }
+        }
+        applyPID(mod, Kp_C, Ki_C, averagePlateTemp);
+        break;
+
+      case WAITING_SYNC_COOLING:
+        mod.currentTarget = TEMP_MIN;
+        applyPID(mod, Kp_C, Ki_C, averagePlateTemp);
+        break;
+
+      case START_COLD_HOLD:
+        mod.phaseStartTime = currentTime;
+        mod.state = IN_COLD_HOLD;
+        break;
+
+      case IN_COLD_HOLD:
+        mod.currentTarget = TEMP_MIN;
+        if (elapsedTime >= HOLD_TIME_MS) {
+          mod.state = WAITING_SYNC_COLD_HOLD;
+          break;
+        }
+        applyPID(mod, Kp_C, Ki_C, averagePlateTemp);
+        break;
+
+      case WAITING_SYNC_COLD_HOLD:
+        mod.currentTarget = TEMP_MIN;
+        applyPID(mod, Kp_C, Ki_C, averagePlateTemp);
+        break;
+
+      case FINISHED:
+        digitalWrite(mod.pinRPWM, LOW);
+        digitalWrite(mod.pinLPWM, LOW);
+        mod.currentTarget = averagePlateTemp;
+        mod.output_to_print = 0.0;        
+        break;
+    }
+  } else {
+    digitalWrite(mod.pinRPWM, LOW);
+    digitalWrite(mod.pinLPWM, LOW);
+    mod.currentTarget = mod.rampInitialized ? mod.startTemp : 0.0;
+  }
+}
+
+// ============================================================================
+// HELPER FUNCTION: PID BASED ON THE SELECTED FEEDBACK TEMPERATURE
+// ============================================================================
+void applyPID(PeltierModule &mod, float Kp, float Ki, float tempFeedback) {
+  float err = mod.currentTarget - tempFeedback;
+  
+  bool inPassiveCooling = false;
+  if (err < -2.0) {
+    inPassiveCooling = true;
+  }
+
+  if (!inPassiveCooling) {
+    mod.int_Peltier += err * 1.0;
+  } else {
+    mod.int_Peltier *= 0.9;
+  }
+  
+  float limit_I = 255.0 / Ki;
+  if (mod.int_Peltier > limit_I) mod.int_Peltier = limit_I;
+  else if (mod.int_Peltier < -limit_I) mod.int_Peltier = -limit_I;
+
+  float out = (err * Kp) + (mod.int_Peltier * Ki);
+  
+  if (inPassiveCooling && out < 0) {
+    out = 0.0;
+  }
+  
+  if (out > 255.0) out = 255.0;
+  else if (out < -255.0) out = -255.0;
+  
+  mod.output_to_print = out;
+  
+  int pwmOut = 0;
+  if (out >= 0) {
+    pwmOut = (int)out;
+    analogWrite(mod.pinLPWM, 0);
+    analogWrite(mod.pinRPWM, pwmOut);
+  } else {
+    pwmOut = (int)(-out);
+    analogWrite(mod.pinRPWM, 0);
+    analogWrite(mod.pinLPWM, pwmOut);
+  }
+}
